@@ -54,8 +54,10 @@ static int aesni_cbc_hmac_sha1_init_key(PROV_CIPHER_CTX *vctx,
     else
         ret = aesni_set_decrypt_key(key, (int)(keylen * 8), &ctx->ks);
 
-    SHA1_Init(&sctx->head); /* handy when benchmarking */
-    sctx->tail = sctx->head;
+    if (!ctx->mac_key_set) {
+        SHA1_Init(&sctx->head); /* handy when benchmarking */
+        sctx->tail = sctx->head;
+    }
     sctx->md = sctx->head;
 
     ctx->payload_length = NO_PAYLOAD_LENGTH;
@@ -638,7 +640,7 @@ static void aesni_cbc_hmac_sha1_set_mac_key(void *vctx,
         SHA1_Init(&ctx->head);
         sha1_update(&ctx->head, mac, len);
         SHA1_Final(hmac_key, &ctx->head);
-    } else {
+    } else if (len > 0) {
         memcpy(hmac_key, mac, len);
     }
 
@@ -653,6 +655,7 @@ static void aesni_cbc_hmac_sha1_set_mac_key(void *vctx,
     sha1_update(&ctx->tail, hmac_key, sizeof(hmac_key));
 
     OPENSSL_cleanse(hmac_key, sizeof(hmac_key));
+    ctx->base_ctx.mac_key_set = 1;
 }
 
 /* EVP_CTRL_AEAD_TLS1_AAD */

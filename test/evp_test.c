@@ -1185,7 +1185,7 @@ static int cipher_test_parse(EVP_TEST *t, const char *keyword,
 
 static int cipher_test_enc(EVP_TEST *t, int enc, size_t out_misalign,
     size_t inp_misalign, int frag, int in_place,
-    const OSSL_PARAM initparams[], int *fips_approved)
+    const OSSL_PARAM initparams[], int *fips_approved, int mac_before_key)
 {
     CIPHER_DATA *expected = t->data;
     unsigned char *in, *expected_out, *tmp = NULL;
@@ -1306,6 +1306,13 @@ static int cipher_test_enc(EVP_TEST *t, int enc, size_t out_misalign,
             goto err;
         }
     }
+    if (mac_before_key
+        && EVP_CIPHER_CTX_ctrl(ctx_base, EVP_CTRL_AEAD_SET_MAC_KEY,
+               (int)expected->mac_key_len, (void *)expected->mac_key)
+            <= 0) {
+        t->err = "SET_MAC_KEY_ERROR";
+        goto err;
+    }
     if (!EVP_CipherInit_ex(ctx_base, NULL, NULL, expected->key, expected->iv, -1)) {
         t->err = "KEY_SET_ERROR";
         goto err;
@@ -1368,7 +1375,7 @@ static int cipher_test_enc(EVP_TEST *t, int enc, size_t out_misalign,
     }
     ERR_pop_to_mark();
 
-    if (expected->mac_key != NULL
+    if (!mac_before_key && expected->mac_key != NULL
         && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_MAC_KEY,
                (int)expected->mac_key_len,
                (void *)expected->mac_key)
@@ -1708,13 +1715,13 @@ static int cipher_test_run(EVP_TEST *t)
                     }
                     if (cdat->enc) {
                         rv = cipher_test_enc(t, 1, out_misalign, inp_misalign,
-                            frag, in_place, initparams, &enc_approved);
+                            frag, in_place, initparams, &enc_approved, 0);
                         if (rv != 1)
                             goto end;
                     }
                     if (cdat->enc != 1) {
                         rv = cipher_test_enc(t, 0, out_misalign, inp_misalign,
-                            frag, in_place, initparams, &dec_approved);
+                            frag, in_place, initparams, &dec_approved, 0);
                         if (rv != 1)
                             goto end;
                     }
@@ -1736,6 +1743,23 @@ static int cipher_test_run(EVP_TEST *t)
                 }
             }
         }
+    }
+    /*
+     * A MAC key installed before the cipher key must be kept. FIPS providers
+     * older than 4.2 discard it, so they are not tested in that order.
+     */
+    if (cdat->mac_key != NULL && fips_provider_version_ge(libctx, 4, 2, 0)) {
+        t->aux_err = "MAC key before cipher key";
+        if (cdat->enc
+            && (rv = cipher_test_enc(t, 1, 0, 0, 0, 1, initparams,
+                    &enc_approved, 1))
+                != 1)
+            goto end;
+        if (cdat->enc != 1
+            && (rv = cipher_test_enc(t, 0, 0, 0, 0, 1, initparams,
+                    &dec_approved, 1))
+                != 1)
+            goto end;
     }
     ctrl2params_free(initparams, params_n, 0);
     t->aux_err = NULL;

@@ -7567,6 +7567,199 @@ static int test_aes_cbc_hmac_sha_large_multiblock_aad(void)
 }
 #endif
 
+/*
+ * Same-context cipher rekeying must preserve a MAC key installed before the
+ * first cipher key. Passing the cipher object again resets the EVP context,
+ * so the rekey passes cipher == NULL. The reference is an independent
+ * context that installs the cipher key first.
+ */
+static int stitched_rekey_encrypt(EVP_CIPHER_CTX *ctx,
+    const unsigned char *pt, size_t pt_len,
+    unsigned char *ct, unsigned char *tag, size_t tag_len)
+{
+    int outl = 0, finl = 0;
+
+    if (!TEST_true(EVP_CIPHER_CTX_set_padding(ctx, 0))
+        || !TEST_true(EVP_EncryptUpdate(ctx, ct, &outl, pt, (int)pt_len))
+        || !TEST_true(EVP_EncryptFinal_ex(ctx, ct + outl, &finl))
+        || !TEST_int_eq(outl + finl, (int)pt_len)
+        || !TEST_int_gt(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG,
+                            (int)tag_len, tag),
+            0))
+        return 0;
+    return 1;
+}
+
+static int test_stitched_mac_key_rekey(void)
+{
+    static const struct {
+        const char *cipher;
+        size_t tag_len;
+    } cases[] = {
+        { "AES-128-CBC-HMAC-SHA1-ETM", 20 },
+        { "AES-128-CBC-HMAC-SHA256-ETM", 32 },
+        { "AES-128-CBC-HMAC-SHA512-ETM", 64 }
+    };
+    static const unsigned char key1[16] = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+    };
+    static const unsigned char key2[16] = {
+        16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1
+    };
+    static const unsigned char iv1[16] = {
+        0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+        0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf
+    };
+    static const unsigned char iv2[16] = {
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f
+    };
+    static const unsigned char mac[16] = {
+        0xca, 0xfe, 0xba, 0xbe, 0xfa, 0xce, 0xdb, 0xad,
+        0xde, 0xca, 0xf8, 0x88, 0x01, 0x02, 0x03, 0x04
+    };
+    static const unsigned char pt[16] = {
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f
+    };
+    EVP_CIPHER *cipher = NULL;
+    EVP_CIPHER_CTX *ctx = NULL, *ref = NULL;
+    unsigned char ct[16], tag[64], ref_ct[16], ref_tag[64], out[16];
+    size_t i;
+    int outl = 0, finl = 0, ret = 0, ran = 0;
+
+    for (i = 0; i < OSSL_NELEM(cases); i++) {
+        const char *mdname = cases[i].tag_len == 64 ? "SHA512"
+            : cases[i].tag_len == 32                ? "SHA256"
+                                                    : "SHA1";
+
+        EVP_CIPHER_free(cipher);
+        cipher = EVP_CIPHER_fetch(testctx, cases[i].cipher, testpropq);
+        if (cipher == NULL) {
+            ERR_clear_error();
+            continue;
+        }
+        ran = 1;
+
+        EVP_CIPHER_CTX_free(ref);
+        if (!TEST_ptr(ref = EVP_CIPHER_CTX_new())
+            || !TEST_true(EVP_EncryptInit_ex(ref, cipher, NULL, key2, iv2))
+            || !TEST_int_gt(EVP_CIPHER_CTX_ctrl(ref, EVP_CTRL_AEAD_SET_MAC_KEY,
+                                (int)sizeof(mac), (void *)mac),
+                0)
+            || !stitched_rekey_encrypt(ref, pt, sizeof(pt),
+                ref_ct, ref_tag, cases[i].tag_len))
+            goto end;
+
+        /*
+         * Encrypt under key1 before rekeying. The MAC key must already be
+         * effective, and must remain effective after the key2 rekey.
+         */
+        EVP_CIPHER_CTX_free(ctx);
+        ctx = NULL;
+        if (!TEST_ptr(ctx = EVP_CIPHER_CTX_new())
+            || !TEST_true(EVP_EncryptInit_ex(ctx, cipher, NULL, NULL, NULL))
+            || !TEST_int_gt(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_MAC_KEY,
+                                (int)sizeof(mac), (void *)mac),
+                0)
+            || !TEST_true(EVP_EncryptInit_ex(ctx, NULL, NULL, key1, iv1))
+            || !stitched_rekey_encrypt(ctx, pt, sizeof(pt),
+                ct, tag, cases[i].tag_len))
+            goto end;
+        {
+            unsigned char key1_ct[16], key1_tag[64];
+
+            EVP_CIPHER_CTX_free(ref);
+            if (!TEST_ptr(ref = EVP_CIPHER_CTX_new())
+                || !TEST_true(EVP_EncryptInit_ex(ref, cipher, NULL, key1, iv1))
+                || !TEST_int_gt(EVP_CIPHER_CTX_ctrl(ref,
+                                    EVP_CTRL_AEAD_SET_MAC_KEY, (int)sizeof(mac), (void *)mac),
+                    0)
+                || !stitched_rekey_encrypt(ref, pt, sizeof(pt),
+                    key1_ct, key1_tag, cases[i].tag_len)
+                || !TEST_mem_eq(ct, sizeof(ct), key1_ct, sizeof(key1_ct))
+                || !TEST_mem_eq(tag, cases[i].tag_len, key1_tag, cases[i].tag_len))
+                goto end;
+        }
+        if (!TEST_true(EVP_EncryptInit_ex(ctx, NULL, NULL, key2, iv2))
+            || !stitched_rekey_encrypt(ctx, pt, sizeof(pt),
+                ct, tag, cases[i].tag_len)
+            || !TEST_mem_eq(ct, sizeof(ct), ref_ct, sizeof(ref_ct))
+            || !TEST_mem_eq(tag, cases[i].tag_len, ref_tag, cases[i].tag_len))
+            goto end;
+        {
+            unsigned char hmac_tag[64];
+            size_t hmac_len = 0;
+
+            if (!TEST_ptr(EVP_Q_mac(testctx, "HMAC", testpropq, mdname, NULL,
+                    mac, sizeof(mac), ct, sizeof(ct),
+                    hmac_tag, sizeof(hmac_tag), &hmac_len))
+                || !TEST_size_t_eq(hmac_len, cases[i].tag_len)
+                || !TEST_mem_eq(tag, cases[i].tag_len, hmac_tag, hmac_len))
+                goto end;
+        }
+
+        /*
+         * A zero-length MAC key must not dereference a NULL pointer. It is
+         * the same HMAC input as 16 zero bytes.
+         */
+        EVP_CIPHER_CTX_free(ctx);
+        ctx = NULL;
+        if (!TEST_ptr(ctx = EVP_CIPHER_CTX_new())
+            || !TEST_true(EVP_EncryptInit_ex(ctx, cipher, NULL, NULL, NULL))
+            || !TEST_int_gt(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_MAC_KEY,
+                                0, NULL),
+                0)
+            || !TEST_true(EVP_EncryptInit_ex(ctx, NULL, NULL, key1, iv1))
+            || !stitched_rekey_encrypt(ctx, pt, sizeof(pt),
+                ct, tag, cases[i].tag_len))
+            goto end;
+        {
+            static const unsigned char zero_mac[16] = { 0 };
+            unsigned char hmac_tag[64];
+            size_t hmac_len = 0;
+
+            if (!TEST_ptr(EVP_Q_mac(testctx, "HMAC", testpropq, mdname, NULL,
+                    zero_mac, sizeof(zero_mac), ct, sizeof(ct),
+                    hmac_tag, sizeof(hmac_tag), &hmac_len))
+                || !TEST_size_t_eq(hmac_len, cases[i].tag_len)
+                || !TEST_mem_eq(tag, cases[i].tag_len, hmac_tag, hmac_len))
+                goto end;
+        }
+
+        EVP_CIPHER_CTX_free(ctx);
+        ctx = NULL;
+        if (!TEST_ptr(ctx = EVP_CIPHER_CTX_new())
+            || !TEST_true(EVP_DecryptInit_ex(ctx, cipher, NULL, NULL, NULL))
+            || !TEST_int_gt(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_MAC_KEY,
+                                (int)sizeof(mac), (void *)mac),
+                0)
+            || !TEST_true(EVP_DecryptInit_ex(ctx, NULL, NULL, key2, iv2))
+            || !TEST_true(EVP_CIPHER_CTX_set_padding(ctx, 0))
+            || !TEST_int_gt(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG,
+                                (int)cases[i].tag_len, ref_tag),
+                0))
+            goto end;
+        outl = finl = 0;
+        if (!TEST_true(EVP_DecryptUpdate(ctx, out, &outl,
+                ref_ct, (int)sizeof(ref_ct)))
+            || !TEST_true(EVP_DecryptFinal_ex(ctx, out + outl, &finl))
+            || !TEST_mem_eq(out, (size_t)(outl + finl), pt, sizeof(pt)))
+            goto end;
+        EVP_CIPHER_CTX_free(ctx);
+        ctx = NULL;
+    }
+
+    if (!ran)
+        return TEST_skip("AES-CBC-HMAC-SHA-ETM ciphers are not available");
+    ret = 1;
+end:
+    EVP_CIPHER_CTX_free(ctx);
+    EVP_CIPHER_CTX_free(ref);
+    EVP_CIPHER_free(cipher);
+    return ret;
+}
+
 #ifndef OPENSSL_NO_ECX
 static int ecxnids[] = {
     NID_X25519,
@@ -9755,6 +9948,7 @@ int setup_tests(void)
     ADD_TEST(test_aes_cbc_hmac_sha_short_multiblock_aad);
     ADD_TEST(test_aes_cbc_hmac_sha_large_multiblock_aad);
 #endif
+    ADD_TEST(test_stitched_mac_key_rekey);
 
 #ifndef OPENSSL_NO_ECX
     ADD_ALL_TESTS(test_ecx_short_keys, OSSL_NELEM(ecxnids));

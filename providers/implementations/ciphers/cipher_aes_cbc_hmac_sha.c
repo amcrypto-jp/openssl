@@ -103,7 +103,8 @@ static int aes_set_ctx_params(void *vctx, const OSSL_PARAM params[])
     hw = (PROV_CIPHER_HW_AES_HMAC_SHA *)ctx->hw;
 
     if (p.key != NULL) {
-        if (p.key->data_type != OSSL_PARAM_OCTET_STRING) {
+        if (p.key->data_type != OSSL_PARAM_OCTET_STRING
+            || (p.key->data == NULL && p.key->data_size != 0)) {
             ERR_raise(ERR_LIB_PROV, PROV_R_FAILED_TO_GET_PARAMETER);
             return 0;
         }

@@ -50,8 +50,10 @@ static int aes_cbc_hmac_sha256_init_key(PROV_CIPHER_CTX *vctx,
     else
         ret = aes_v8_set_decrypt_key(key, keylen * 8, &ctx->ks);
 
-    SHA256_Init(&sctx->head); /* handy when benchmarking */
-    sctx->tail = sctx->head;
+    if (!ctx->mac_key_set) {
+        SHA256_Init(&sctx->head); /* handy when benchmarking */
+        sctx->tail = sctx->head;
+    }
 
     return ret < 0 ? 0 : 1;
 }
@@ -142,7 +144,7 @@ static void aes_cbc_hmac_sha256_set_mac_key(void *vctx,
         SHA256_Init(&ctx->head);
         sha256_update(&ctx->head, mac, len);
         SHA256_Final(hmac_key, &ctx->head);
-    } else {
+    } else if (len > 0) {
         memcpy(hmac_key, mac, len);
     }
 
@@ -157,6 +159,7 @@ static void aes_cbc_hmac_sha256_set_mac_key(void *vctx,
     sha256_update(&ctx->tail, hmac_key, sizeof(hmac_key));
 
     OPENSSL_cleanse(hmac_key, sizeof(hmac_key));
+    ctx->base_ctx.mac_key_set = 1;
 }
 
 static int aes_cbc_hmac_sha256_cipher(PROV_CIPHER_CTX *vctx,
